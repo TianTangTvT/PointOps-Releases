@@ -1,0 +1,196 @@
+#!/usr/bin/python3
+import base64,fcntl,gzip,hashlib,io,json,os,re,shutil,sqlite3,subprocess,sys,tempfile,time
+from pathlib import Path
+URL='https://raw.githubusercontent.com/TianTangTvT/PointOps-Releases/main/hk3/'
+KEY="""-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAIJMRsqspRo72dunOER8/AWyKroybXHlLf6A2QWkwgME=
+-----END PUBLIC KEY-----
+"""
+ROOT=Path('/root/PointOps')
+STATE=Path('/root/.pointops-auto')
+UNIT=Path('/etc/systemd/system')
+CMD='/usr/local/sbin/pointops-update'
+DC=['docker','compose']
+def require(test,msg):
+    if not test: raise RuntimeError(msg)
+def run(*args,timeout=60):
+    return subprocess.check_output(args,timeout=timeout)
+def fetch(name,limit):
+    data=run('curl','-fsS','--max-time','40','--connect-timeout','10','--max-filesize',str(limit),URL+name+'?t='+str(int(time.time())),timeout=45)
+    require(len(data)<=limit,'文件过大')
+    return data
+def verify(meta):
+    v,h=meta['version'],meta['sha256']
+    require(type(v)==int and 50<v<10000000 and re.fullmatch('[0-9a-f]{64}',h),'版本信息有误')
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        d=Path(tmp)
+        (d/'pub').write_text(KEY)
+        (d/'msg').write_text('PointOps-HK-v1:'+str(v)+':'+h)
+        (d/'sig').write_bytes(base64.b64decode(meta['signature'],validate=True))
+        run('openssl','pkeyutl','-verify','-pubin','-inkey',d/'pub','-rawin','-in',d/'msg','-sigfile',d/'sig')
+    return v
+def unpack(raw,meta,d):
+    require(hashlib.sha256(raw).hexdigest()==meta['sha256'],'下载校验失败')
+    with gzip.GzipFile(fileobj=io.BytesIO(base64.b64decode(raw,validate=True))) as z:
+        content=z.read(32000001)
+    require(len(content)<=32000000,'包过大')
+    files=json.loads(content)
+    required={'room.cjs','web/index.html','web/game.css','web/game.js','web/favicon.svg','web/avatar.svg'}
+    require(required.issubset(files),'包不完整')
+    (d/'web').mkdir(mode=0o755)
+    (d/'web').chmod(0o755)
+    for n,b in files.items():
+        require(n in required or re.fullmatch(r'web/[a-zA-Z0-9_-]+\.svg',n),'文件路径不允许')
+        (d/n).write_bytes(base64.b64decode(b,validate=True))
+        (d/n).chmod(0o644)
+    require(version(d)==meta['version'],'版本不符')
+def version(d):
+    return int(re.search('name="pointops-version" content="([0-9]+)"',(d/'web/index.html').read_text())[1])
+def active():
+    db=sqlite3.connect('file:data/game.sqlite?mode=ro',uri=True,timeout=4)
+    try:
+        cutoff=time.time()*1000-900000
+        for state, in db.execute("SELECT state FROM rooms WHERE state<>''"):
+            r=json.loads(state)
+            if r.get('game') and r['game'].get('phase')!='end' and any((p.get('seen') or 0)>cutoff for p in r['players']):
+                return True
+        return False
+    finally: db.close()
+def stop():
+    run(*DC,'stop','-t','5','game')
+def up():
+    run(*DC,'up','-d','--no-deps','--force-recreate','game')
+def healthy(v):
+    host=re.search(r'^GAME_HOST=([a-zA-Z0-9.-]+)$',Path('.env').read_text(),re.M)[1]
+    base='https://'+host
+    args=['curl','-fsS','--max-time','4','--resolve',host+':443:127.0.0.1']
+    for _ in range(12):
+        try:
+            html=run(*args,base+'/').decode()
+            if ('name="pointops-version" content="'+str(v)+'"') in html:
+                body=json.dumps(dict(action='sync',key='a'*48,code='999999'))
+                reply=json.loads(run(*args,'-H','Content-Type: application/json','--data',body,base+'/api/room'))
+                if reply.get('error') in ('房间不存在或已解散','你已被移出房间') and all(run(*args,base+'/'+f)==Path('web',f).read_bytes() for f in ['game.js','game.css']):return True
+        except (subprocess.SubprocessError,ValueError):pass
+        time.sleep(1)
+    return False
+def switch(d):
+    for n in ['room.cjs','web']:
+        dest=Path(n)
+        if dest.is_dir():shutil.rmtree(dest)
+        elif dest.exists():dest.unlink()
+        if n=='web':shutil.copytree(d/n,dest)
+        else:shutil.copy2(d/n,dest)
+def atomic(p,value):
+    t=p.with_suffix('.tmp')
+    t.write_text(value)
+    t.replace(p)
+def rollback(marker):
+    backup=STATE/marker.read_text()
+    print('正在恢复原程序',backup,flush=True)
+    stop()
+    switch(backup)
+    up()
+    require(healthy(version(backup)),'恢复后检查失败，请检查 docker compose ps')
+    marker.unlink()
+    print('已恢复旧版，保留原数据库')
+def update():
+    marker=STATE/'pending'
+    if marker.exists():
+        rollback(marker)
+        return
+    if (STATE/'paused').exists():
+        print('更新已暂停')
+        return
+    m=json.loads(fetch('latest.json',4096))
+    v=verify(m)
+    old=version(ROOT)
+    print('香港服 v%d，已签名正式版 v%d'%(old,v),flush=True)
+    if v<=old:return
+    if (STATE/'failed').exists() and (STATE/'failed').read_text()==str(v):
+        print('此版本曾失败，等待更高版本或人工重试')
+        return
+    if active():
+        print('有进行中的对局，稍后重试')
+        return
+    with tempfile.TemporaryDirectory(dir=STATE) as tmp:
+        d=Path(tmp)
+        unpack(fetch('v%d.txt'%v,12000000),m,d)
+        require(shutil.disk_usage(ROOT).free>sum(x.stat().st_size for x in Path('data').glob('*'))+150000000,'备份空间不足')
+        if active():return
+        backup=Path(tempfile.mkdtemp(prefix='backup-v%d-'%old,dir=STATE))
+        shutil.copy2('room.cjs',backup)
+        shutil.copytree('web',backup/'web')
+        print('备份目录',backup,flush=True)
+        atomic(marker,backup.name)
+        try:
+            stop()
+            if active():
+                up()
+                marker.unlink()
+                print('检测到刚开始的对局，更新推迟')
+                return
+            shutil.copytree('data',backup/'data',symlinks=True)
+            switch(d)
+            up()
+            require(healthy(v),'HTTPS 或服务检查失败')
+            marker.unlink()
+        except BaseException:
+            atomic(STATE/'failed',str(v))
+            rollback(marker)
+            raise
+        print('香港服 v%d 更新成功，HTTPS 和游戏接口检查通过'%v,flush=True)
+        for p in sorted(STATE.glob('backup-v*-*'),key=lambda p:p.stat().st_mtime,reverse=True)[5:]:
+            if p.is_dir() and not p.is_symlink():shutil.rmtree(p)
+def install():
+    require(verify(json.loads(fetch('latest.json',4096)))>=version(ROOT),'版本源过旧')
+    require(healthy(version(ROOT)),'当前服务健康检查未通过，未安装')
+    active()
+    target=Path(CMD)
+    if target.is_file():
+        backup=STATE/'updater-before-hk3'
+        if not backup.exists():
+            shutil.copy2(target,backup)
+    temp=target.with_suffix('.new')
+    temp.write_bytes(Path(__file__).read_bytes())
+    temp.chmod(0o700)
+    temp.replace(target)
+    (UNIT/'pointops-update.service').write_text("""[Unit]
+Description=PointOps signed HK release
+After=docker.service network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pointops-update
+TimeoutStartSec=6min
+UMask=0077
+""")
+    (UNIT/'pointops-update.timer').write_text("""[Unit]
+Description=Check PointOps HK updates
+[Timer]
+OnActiveSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+[Install]
+WantedBy=timers.target
+""")
+    run('systemctl','daemon-reload')
+    run('systemctl','enable','--now','pointops-update.timer')
+    run('systemctl','is-active','--quiet','pointops-update.timer')
+    print('自动更新已启用，每两分钟检查一次',flush=True)
+def main():
+    require(os.getuid()==0,'请以 root 身份执行')
+    os.umask(0o077)
+    script=Path(__file__).resolve()
+    os.chdir(ROOT)
+    require(all(Path(f).is_file() for f in ['server.cjs','compose.yaml','.env','data/game.sqlite']),'未找到香港服原目录')
+    STATE.mkdir(mode=0o700,exist_ok=True)
+    with open('.update.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if sys.argv[1:]==['install']:
+            globals()['__file__']=str(script)
+            install()
+        update()
+if __name__=='__main__':main()
+
+
